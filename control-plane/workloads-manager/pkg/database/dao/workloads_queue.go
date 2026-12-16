@@ -92,6 +92,12 @@ func DbUpsertWorkload(ctx context.Context, qRecord *models.WorkloadsQueueRecord)
 // has its own queue writer and deliberately leaves the configuration count alone.
 func writeWorkloadQueueRecord(ctx context.Context, workload *models.WorkloadsQueueRecord, write func(orm.DB) *api.Error) *api.Error {
 	db := runaidb.DB().WithContext(ctx)
+	if configuration := workload.Configuration; configuration != nil && len(configuration.SubmitterIdPClaims) > 0 {
+		// Use the write session so unrelated queries keep their normal diagnostics.
+		if err := redactSQLArguments(db); err != nil {
+			return api.NewError(http.StatusServiceUnavailable, "could not save workload configuration", nil).WithDetails(err)
+		}
+	}
 	if !workload.IsPublicYAMLSubmission() {
 		return write(db)
 	}
