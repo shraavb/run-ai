@@ -6,6 +6,7 @@
 package gvk_compliance
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net/http"
@@ -42,32 +43,33 @@ type FinalizableEnforcement interface {
 
 // newEnforcement constructs the matching enforcement for whichever variant is populated on the given
 // PolicyRuleEnforcement. Returns nil if none of the known variants is set.
-func newEnforcement(a *policyApi.PolicyRuleEnforcement) Enforcement {
+func newEnforcement(ctx context.Context, rule *ResolvedRule, a *policyApi.PolicyRuleEnforcement) (Enforcement, *policyApi.Error) {
 	switch {
 	case a.PolicyEnforcementSet != nil:
-		return &SetEnforcement{value: a.PolicyEnforcementSet.GetSet(), overwrite: true}
+		return newValueEnforcement(ctx, rule, a.PolicyEnforcementSet.GetSet(), true)
 	case a.PolicyEnforcementDefault != nil:
-		return &SetEnforcement{value: a.PolicyEnforcementDefault.GetDefault(), overwrite: false}
+		return newValueEnforcement(ctx, rule, a.PolicyEnforcementDefault.GetDefault(), false)
 	case a.PolicyEnforcementMatch != nil:
-		return &MatchEnforcement{enforcement: a.PolicyEnforcementMatch}
+		return &MatchEnforcement{enforcement: a.PolicyEnforcementMatch}, nil
 	case a.PolicyEnforcementElements != nil:
-		return &ElementsEnforcement{enforcement: a.PolicyEnforcementElements}
+		return &ElementsEnforcement{enforcement: a.PolicyEnforcementElements}, nil
 	case a.PolicyEnforcementItems != nil:
-		return &ItemsEnforcement{enforcement: a.PolicyEnforcementItems}
+		return &ItemsEnforcement{enforcement: a.PolicyEnforcementItems}, nil
 	case a.PolicyEnforcementLength != nil:
-		return &LengthEnforcement{enforcement: a.PolicyEnforcementLength}
+		return &LengthEnforcement{enforcement: a.PolicyEnforcementLength}, nil
 	case a.PolicyEnforcementOptions != nil:
-		return &OptionsEnforcement{enforcement: a.PolicyEnforcementOptions}
+		return &OptionsEnforcement{enforcement: a.PolicyEnforcementOptions}, nil
 	case a.PolicyEnforcementQuantityRange != nil:
-		return &QuantityRangeEnforcement{enforcement: a.PolicyEnforcementQuantityRange}
+		return &QuantityRangeEnforcement{enforcement: a.PolicyEnforcementQuantityRange}, nil
 	case a.PolicyEnforcementRange != nil:
-		return &RangeEnforcement{enforcement: a.PolicyEnforcementRange}
+		return &RangeEnforcement{enforcement: a.PolicyEnforcementRange}, nil
 	case a.PolicyEnforcementRequired != nil:
-		return &RequiredEnforcement{enforcement: a.PolicyEnforcementRequired}
+		return &RequiredEnforcement{enforcement: a.PolicyEnforcementRequired}, nil
 	case a.PolicyEnforcementBlocked != nil:
-		return &BlockedEnforcement{enforcement: a.PolicyEnforcementBlocked}
+		return &BlockedEnforcement{enforcement: a.PolicyEnforcementBlocked}, nil
 	}
-	return nil
+	LogBrokenRule(rule.rule, "unknown enforcement type on field %s", rule.rule.Field)
+	return nil, nil
 }
 
 type MatchEnforcement struct {
