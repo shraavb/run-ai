@@ -11,7 +11,6 @@ import (
 
 	"github.com/dsx-ai-factory/run-ai/runai-application-packages/convutils"
 	"github.com/dsx-ai-factory/run-ai/runai-common-packages/logging"
-	"github.com/dsx-ai-factory/run-ai/runai-common-packages/runaictx"
 
 	"github.com/dsx-ai-factory/run-ai/control-plane/workloads-and-policies/clients/policies"
 	"github.com/dsx-ai-factory/run-ai/control-plane/workloads-and-policies/gvk_compliance"
@@ -62,12 +61,7 @@ func ApplyPolicy(ctx context.Context, workload *models.WorkloadsQueueRecord, max
 		specSelectors = *bd.SpecSelectors
 	}
 
-	var submitterClaims map[runaictx.ContextField]string
-	if workload.Configuration != nil {
-		submitterClaims = workload.Configuration.SubmitterIdPClaims
-	}
-	policyCtx := withSubmitterIdPClaims(ctx, submitterClaims)
-	errs := gvk_compliance.RunRulesWithDependencies(policyCtx, manifest, rules, specSelectors, maxErrors, gvk_compliance.AllCycles)
+	errs := gvk_compliance.RunRulesWithDependencies(ctx, manifest, rules, specSelectors, maxErrors, gvk_compliance.AllCycles)
 	if len(errs) == 0 {
 		return nil
 	}
@@ -77,35 +71,4 @@ func ApplyPolicy(ctx context.Context, workload *models.WorkloadsQueueRecord, max
 		errResp = append(errResp, api.NewError(int(err.Code), err.Message, nil))
 	}
 	return errResp
-}
-
-var submitterIdPClaimFields = [...]runaictx.ContextField{
-	runaictx.CfUId,
-	runaictx.CfGId,
-	runaictx.CfSupplementalGroups,
-}
-
-func captureSubmitterIdPClaims(ctx context.Context) map[runaictx.ContextField]string {
-	claims := make(map[runaictx.ContextField]string, len(submitterIdPClaimFields))
-	for _, field := range submitterIdPClaimFields {
-		if claim := runaictx.GetString(ctx, field); claim != nil && *claim != "" {
-			claims[field] = *claim
-		}
-	}
-	if len(claims) == 0 {
-		return nil
-	}
-	return claims
-}
-
-func withSubmitterIdPClaims(ctx context.Context, claims map[runaictx.ContextField]string) context.Context {
-	// Shadow each claim key so absent submitter claims cannot fall back to the updater.
-	for _, field := range submitterIdPClaimFields {
-		var value any
-		if claim, found := claims[field]; found {
-			value = claim
-		}
-		ctx = context.WithValue(ctx, field, value)
-	}
-	return ctx
 }

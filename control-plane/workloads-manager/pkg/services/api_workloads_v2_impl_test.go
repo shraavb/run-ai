@@ -46,8 +46,6 @@ import (
 	"github.com/dsx-ai-factory/run-ai/runai-cluster/common/cluster-capabilities/checker"
 	checkerClusterClient "github.com/dsx-ai-factory/run-ai/runai-cluster/common/cluster-capabilities/clients/cluster"
 	cache "github.com/dsx-ai-factory/run-ai/runai-common-packages/cache/v2"
-	"github.com/dsx-ai-factory/run-ai/runai-common-packages/runaictx"
-	runaictxhttp "github.com/dsx-ai-factory/run-ai/runai-common-packages/runaictx/http"
 	"github.com/dsx-ai-factory/run-ai/runai-common-packages/runaidb"
 	"github.com/dsx-ai-factory/run-ai/runai-common-packages/runaidb/orm"
 	kartav1alpha1 "github.com/run-ai/karta/pkg/api/runai/v1alpha1"
@@ -739,7 +737,7 @@ var _ = Describe("WorkloadsV2Impl", func() {
 			// The archive must keep plugin fields written by another manager version
 			// and numbers too large for a float64 to represent.
 			_, err := runaidb.DB().Exec(`UPDATE workloads_queue SET configuration =
-				configuration || '{"extraPlugin":{"value":9007199254740993},"submitterIdpClaims":{"uid":"90501"}}'::jsonb WHERE id = ?`, id)
+				configuration || '{"extraPlugin":{"value":9007199254740993}}'::jsonb WHERE id = ?`, id)
 			Expect(err).NotTo(HaveOccurred())
 			previous = current()
 
@@ -821,10 +819,7 @@ var _ = Describe("WorkloadsV2Impl", func() {
 				Expect(snapshot.ProjectId).To(Equal(previous.ProjectId))
 				Expect(snapshot.RawManifest).To(MatchJSON(gojsonq.ToBytes(previous.RawManifest)))
 				Expect(snapshot.EffectiveManifest).To(MatchJSON(gojsonq.ToBytes(previous.EffectiveManifest)))
-				Expect(snapshot.Configuration).To(HaveValue(And(
-					ContainSubstring("9007199254740993"),
-					Not(ContainSubstring("submitterIdpClaims")),
-				)))
+				Expect(snapshot.Configuration).To(HaveValue(ContainSubstring("9007199254740993")))
 				if calls == 1 {
 					first = &snapshot
 					return workloadsApi.NewError(http.StatusServiceUnavailable, "snapshot acknowledgment lost")
@@ -840,7 +835,6 @@ var _ = Describe("WorkloadsV2Impl", func() {
 			Expect(calls).To(Equal(2))
 			Expect(current().UpdateCount).To(BeNumerically(">", previous.UpdateCount))
 			Expect(current().RawManifest["spec"]).To(HaveKeyWithValue("replicas", json.Number("3")))
-			Expect(current().Configuration.SubmitterIdPClaims).To(HaveKeyWithValue(runaictx.CfUId, "90501"))
 		})
 
 		DescribeTable("keeps the outgoing configuration available for retry when workloads-service rejects the archive", func(status int32) {
@@ -1311,148 +1305,6 @@ var _ = Describe("WorkloadsV2Impl", func() {
 				})
 			})
 		})
-	})
-
-	Context("IdP value source policy", func() {
-		var policy policyApi.GetGvkPolicyResp
-
-		BeforeEach(func() {
-			policy = policyApi.GetGvkPolicyResp{}
-			Expect(json.Unmarshal([]byte(`{
-				"effectiveRules": [
-					{"field":"runAsUser","specSelector":"allContainers","enforcements":[{"set":{"fromIdpToken":"uid"}}]},
-					{"field":"runAsGroup","specSelector":"allContainers","enforcements":[{"set":{"fromIdpToken":"gid"}}]},
-					{"field":"supplementalGroups","specSelector":"podSpec","enforcements":[{"set":{"fromIdpToken":"supplementalGroups"}}]}
-				],
-				"breakdown": {
-					"fields": {
-						"runAsUser":[{"specSelectors":["allContainers"],"specRef":"securityContext.runAsUser","formatter":{"builtin":"KeyValue"}}],
-						"runAsGroup":[{"specSelectors":["allContainers"],"specRef":"securityContext.runAsGroup","formatter":{"builtin":"KeyValue"}}],
-						"supplementalGroups":[{"specSelectors":["podSpec"],"specRef":"securityContext.supplementalGroups","formatter":{"builtin":"KeyValue"}}]
-					},
-					"specSelectors": {
-						"allContainers":{"query":".spec.template.spec.containers[]"},
-						"podSpec":{"query":".spec.template.spec"}
-					}
-				}
-			}`), &policy)).To(Succeed())
-			policyMock := policies.SimpleMockClientFactory{}
-			policyMock.WithGvkPolicy(randoms.ProjectIdStr, policyApi.GVK{
-				Group: *policyApi.NewNullableString(sampleGvk.Group), Kind: sampleGvk.Kind, Version: sampleGvk.Version,
-			}, &policy)
-			policies.SetMock(policyMock)
-		})
-
-		podSpec := func(manifest map[string]any) map[string]any {
-			return manifest["spec"].(map[string]any)["template"].(map[string]any)["spec"].(map[string]any)
-		}
-		container := func(spec map[string]any) map[string]any {
-			return spec["containers"].([]any)[0].(map[string]any)
-		}
-		withClaims := func(ctx context.Context, uid, gid, groups string) context.Context {
-			ctx = context.WithValue(ctx, runaictx.CfUId, uid)
-			ctx = context.WithValue(ctx, runaictx.CfGId, gid)
-			return context.WithValue(ctx, runaictx.CfSupplementalGroups, groups)
-		}
-		applyRequest := func(method, path string, ctx context.Context, body any) *httptest.ResponseRecorder {
-			req := httptest.NewRequest(method, testHost+path, makePayload(body))
-			req.Header = *runaictxhttp.GetHeaders(ctx)
-			resp := httptest.NewRecorder()
-			router.ServeHTTP(resp, req)
-			return resp
-		}
-
-		It("validates the submitter's IdP UID during creation", func() {
-			var constraint policyApi.PolicyRuleEnforcement
-			Expect(json.Unmarshal([]byte(`{"range":{"min":2000}}`), &constraint)).To(Succeed())
-			uidRule := &policy.EffectiveRules[0]
-			uidRule.Enforcements = append(uidRule.Enforcements, constraint)
-			container(podSpec(sampleManifest))["securityContext"] = map[string]any{"runAsUser": 3001}
-			request := &api.WorkloadV2CreateRequest{
-				Metadata: api.WorkloadV2MetadataCreateParams{Name: "token-uid", ProjectId: randoms.ProjectIdStr},
-				Manifest: sampleManifest,
-			}
-			ctx := context.WithValue(setContext(randoms.TenantIdStr, adminUser, nil), runaictx.CfUId, "1001")
-			resp := applyRequest(http.MethodPost, urlWorkloads, ctx, request)
-			Expect(resp.Code).To(Equal(http.StatusBadRequest), resp.Body.String())
-			Expect(resp.Body.String()).To(ContainSubstring("field runAsUser failed range validation"))
-		})
-
-		DescribeTable("rejects caller-supplied submitter claims", func(method, path string) {
-			request := map[string]any{
-				"metadata": map[string]any{
-					"configuration": map[string]any{"submitterIdpClaims": map[string]string{"uid": "9001"}},
-				},
-				"manifest": sampleManifest,
-			}
-			resp := applyRequest(method, path, setContext(randoms.TenantIdStr, adminUser, nil), request)
-			Expect(resp.Code).To(Equal(http.StatusBadRequest), resp.Body.String())
-			Expect(resp.Body.String()).To(ContainSubstring("submitterIdpClaims"))
-		},
-			Entry("on create", http.MethodPost, urlWorkloads),
-			Entry("on update", http.MethodPut, urlWorkloads+"/"+uuid.NewString()),
-		)
-
-		DescribeTable("keeps the submitter's UID, GID, and groups when another user updates the workload", func(creatorGroups string, expectedGroups []any) {
-			expectAccepted := func(resp *httptest.ResponseRecorder) api.WorkloadV2 {
-				Expect(resp.Code).To(Equal(http.StatusAccepted), resp.Body.String())
-				Expect(resp.Body.String()).NotTo(ContainSubstring("submitterIdpClaims"))
-				var workload api.WorkloadV2
-				decoder := json.NewDecoder(resp.Body)
-				decoder.UseNumber()
-				Expect(decoder.Decode(&workload)).To(Succeed())
-				return workload
-			}
-			spec := podSpec(sampleManifest)
-			container(spec)["securityContext"] = map[string]any{"runAsUser": 3001, "runAsGroup": 3002}
-			spec["securityContext"] = map[string]any{"supplementalGroups": []int{3003}}
-			expectedUID, expectedGID := json.Number("3001"), json.Number("3002")
-			if creatorGroups != "" {
-				expectedUID, expectedGID = json.Number("1001"), json.Number("1002")
-			}
-
-			expectSubmitterIDs := func(workload api.WorkloadV2) {
-				spec := podSpec(workload.WorkloadManifest)
-				Expect(container(spec)["securityContext"]).To(HaveKeyWithValue("runAsUser", expectedUID))
-				Expect(container(spec)["securityContext"]).To(HaveKeyWithValue("runAsGroup", expectedGID))
-				Expect(spec["securityContext"]).To(HaveKeyWithValue("supplementalGroups", expectedGroups))
-			}
-
-			create := &api.WorkloadV2CreateRequest{
-				Metadata: api.WorkloadV2MetadataCreateParams{
-					Name: "token-claims-update", ProjectId: randoms.ProjectIdStr,
-					Category: convutils.Ref("train"), Priority: convutils.Ref("high"),
-				},
-				Manifest: sampleManifest,
-			}
-			creator := setContext(randoms.TenantIdStr, "creator", nil)
-			if creatorGroups != "" {
-				creator = withClaims(creator, "1001", "1002", creatorGroups)
-			}
-			created := expectAccepted(applyRequest(http.MethodPost, urlWorkloads, creator, create))
-			expectSubmitterIDs(created)
-
-			container(spec)["image"] = "nginx:1.21"
-			updatePath := urlWorkloads + "/" + created.Metadata.Id
-			update := &api.WorkloadV2UpdateRequest{
-				Metadata: api.WorkloadV2MetadataUpdateParams{Configuration: &api.WorkloadV2MetadataUpdateConfiguration{}},
-				Manifest: sampleManifest,
-			}
-			editor := setContext(randoms.TenantIdStr, "editor", nil)
-			updated := expectAccepted(applyRequest(http.MethodPut, updatePath, withClaims(editor, "2001", "2002", "2003"), update))
-			Expect(updated.Metadata.UpdatedBy).To(Equal("editor"))
-			Expect(container(podSpec(updated.WorkloadManifest))["image"]).To(Equal("nginx:1.21"))
-			expectSubmitterIDs(updated)
-
-			container(spec)["image"] = "nginx:1.22"
-			updated = expectAccepted(applyRequest(http.MethodPut, updatePath, editor, &api.WorkloadV2UpdateRequest{Manifest: sampleManifest}))
-			Expect(container(podSpec(updated.WorkloadManifest))["image"]).To(Equal("nginx:1.22"))
-			expectSubmitterIDs(updated)
-		},
-			Entry("with the creator's saved claims", "1003,1004", []any{json.Number("1003"), json.Number("1004")}),
-			Entry("with explicitly empty groups in the creator's token", "[]", []any{}),
-			Entry("without saved creator claims", "", []any{json.Number("3003")}),
-		)
 	})
 
 	Context("gvk policy is skipped for workloads translated from v1", func() {
